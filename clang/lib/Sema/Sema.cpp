@@ -76,6 +76,7 @@
 #include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/Support/TimeProfiler.h"
+#include "clang/Sema/OverloadCallback.h"
 #include <optional>
 
 using namespace clang;
@@ -1645,6 +1646,9 @@ void Sema::ActOnEndOfTranslationUnit() {
     TUScope = nullptr;
 
   checkExposure(Context.getTranslationUnitDecl());
+  for (auto& c:OverloadInspectionCallbacks){
+	  c->atEnd();
+  }
 }
 
 

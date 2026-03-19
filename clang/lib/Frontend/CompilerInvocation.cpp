@@ -2874,6 +2874,37 @@ static void GenerateFrontendArgs(const FrontendOptions &Opts,
     };
   }
 
+  if (Opts.OvInsSettings.enabled) {//Move it?
+      static constexpr llvm::StringLiteral OptPrefixes[]{
+        "Hide","Show","Verbose"
+      };
+      static constexpr llvm::StringLiteral TimeOptPrefixes[]{
+        "Hide","Unique","Summarize","Only"
+      };
+      std::string argStr;
+      llvm::raw_string_ostream os(argStr);
+      for (const auto&[from,to]:Opts.OvInsSettings.Intervals){
+        os<<from<<"-"<<to<<",";
+      }
+      if (Opts.OvInsSettings.CandFunName!="")
+        os<<"CandName:"<<Opts.OvInsSettings.CandFunName<<",";
+      os<<(Opts.OvInsSettings.ShowEmptyOverloads?"Show":"Hide")<<"EmptyOverloads,"
+        <<(Opts.OvInsSettings.ShowIncludes?"Show":"Hide")<<"Includes,"
+        <<(Opts.OvInsSettings.ShowNonViableCands?"Show":"Hide")<<"NonViableCands,"
+        <<(Opts.OvInsSettings.ShowImplicitConversions?"Show":"Hide")<<"ImplicitConversions,"
+        <<(Opts.OvInsSettings.ShowBuiltInNonViable?"Show":"Hide")<<"BuiltInNonViable,"
+        <<(Opts.OvInsSettings.ShowTemplateSpecs?"Show":"Hide")<<"TemplateSpecs,"
+        <<(Opts.OvInsSettings.SummarizeBuiltInBinOps?"Summarize":"Show")<<"BuiltInBinOps,"
+        <<TimeOptPrefixes[Opts.OvInsSettings.measureTime]<<"Time,"
+        <<OptPrefixes[Opts.OvInsSettings.ShowCompares]<<"Compares,"
+        <<OptPrefixes[Opts.OvInsSettings.ShowConversions]<<"Conversions,"
+        <<"ProfileLevel:"<<Opts.OvInsSettings.ProfileLevel
+        <<(Opts.OvInsSettings.PrintYAML?",PrintYAML":"");
+      GenerateArg(Consumer, OPT_ovins_dump_opt,argStr);
+  }
+  if (Opts.OverloadCaching){
+      GenerateArg(Consumer, OPT_ov_cache );
+  }
   // FIXME: Simplify the complex 'AST dump' command line.
   if (Opts.ProgramAction == frontend::ASTDump) {
     GenerateProgramAction = [&]() {
@@ -3028,6 +3059,112 @@ static bool ParseFrontendArgs(FrontendOptions &Opts, ArgList &Args,
 #undef FRONTEND_OPTION_WITH_MARSHALLING
 
   Opts.ProgramAction = frontend::ParseSyntaxOnly;
+
+  if (Args.hasArg(OPT_ov_cache)){
+    Opts.OverloadCaching=true;
+  }
+  if (Args.hasArg(OPT_ovins_dump_opt,OPT_ovins_dump)){
+    auto* A=Args.getLastArg(OPT_ovins_dump_opt,OPT_ovins_dump);
+    OptSpecifier Opt = OptSpecifier(A->getOption().getID());
+    Opts.OvInsSettings.enabled=true;
+    if (Opt== OPT_ovins_dump){
+    }
+    if (Opt == OPT_ovins_dump_opt){
+
+      const auto& x=A->getValues();
+      for (const std::string s:x){
+        if (s=="ShowNonViableCands"){
+          Opts.OvInsSettings.ShowNonViableCands=true;
+        } else if (s=="HideNonViableCands"){
+          Opts.OvInsSettings.ShowNonViableCands=false;
+        } else if (s=="ShowIncludes"){
+          Opts.OvInsSettings.ShowIncludes=true;
+        } else if (s=="HideIncludes"){
+          Opts.OvInsSettings.ShowIncludes=false;
+        } else if (s=="ShowEmptyOverloads"){
+          Opts.OvInsSettings.ShowEmptyOverloads=true;
+        } else if (s=="HideEmptyOverloads"){
+          Opts.OvInsSettings.ShowEmptyOverloads=false;
+        } else if (s=="ShowBuiltInNonViable"){
+          Opts.OvInsSettings.ShowBuiltInNonViable=true;
+        } else if (s=="HideBuiltInNonViable"){
+          Opts.OvInsSettings.ShowBuiltInNonViable=false;
+        } else if (s=="ShowImplicitConversions"){
+          Opts.OvInsSettings.ShowImplicitConversions=true;
+        } else if (s=="HideImplicitConversions"){
+          Opts.OvInsSettings.ShowImplicitConversions=false;
+        } else if (s=="ShowConversions"){
+          Opts.OvInsSettings.ShowConversions=clang::FrontendOptions::SC_Normal;
+        } else if (s=="HideConversions"){
+          Opts.OvInsSettings.ShowConversions=clang::FrontendOptions::SC_Hide;
+        } else if (s=="VerboseConversions"){
+          Opts.OvInsSettings.ShowConversions=clang::FrontendOptions::SC_Verbose;
+        } else if (s=="ShowCompares"){
+          Opts.OvInsSettings.ShowCompares=clang::FrontendOptions::SC_Normal;
+        } else if (s=="HideCompares"){
+          Opts.OvInsSettings.ShowCompares=clang::FrontendOptions::SC_Hide;
+        } else if (s=="VerboseCompares"){
+          Opts.OvInsSettings.ShowCompares=clang::FrontendOptions::SC_Verbose;
+        //"Unique","Summarize","OnlySumm"
+        } else if (s=="HideTime"){
+          Opts.OvInsSettings.measureTime=clang::FrontendOptions::SC_None;
+        } else if (s=="UniqueTime"){
+          Opts.OvInsSettings.measureTime=clang::FrontendOptions::SC_Unique;
+        } else if (s=="SummarizeTime"){
+          Opts.OvInsSettings.measureTime=clang::FrontendOptions::SC_Summaize;
+        } else if (s=="OnlyTime"){
+          Opts.OvInsSettings.measureTime=clang::FrontendOptions::SC_OnlyTime;
+        } else if (s=="SummarizeBuiltInBinOps"){
+          Opts.OvInsSettings.SummarizeBuiltInBinOps=true;
+        } else if (s=="ShowBuiltInBinOps"){
+          Opts.OvInsSettings.SummarizeBuiltInBinOps=false;
+        } else if (s=="ShowTemplateSpecs"){
+          Opts.OvInsSettings.ShowTemplateSpecs=true;
+        } else if (s=="HideTemplateSpecs"){
+          Opts.OvInsSettings.ShowTemplateSpecs=false;
+        } else if (s=="PrintYAML"){
+          Opts.OvInsSettings.PrintYAML=true;
+        } else if (s.substr(0,13)=="ProfileLevel:"){
+          char* c;
+          int tmp=std::strtol(s.c_str()+13,&c,10);
+          if (tmp<0 || tmp>7) {
+            llvm::errs()<<"ProfileLevel must be 0-7\nIgnoring "<<tmp<<"\n";
+          } else {
+            Opts.OvInsSettings.ProfileLevel=tmp;
+          }
+        } else if (s.substr(0,9)=="CandName:"){
+          Opts.OvInsSettings.CandFunName=s.substr(9);
+        } else {
+          bool valid=true;
+
+          size_t toSize;
+          int from=std::stoi(s,&toSize),to;
+          if (toSize==s.size())
+            to=from;
+          else
+            if (s[toSize]!='-')
+              valid=false;
+            else{
+              char* end;
+              to=std::strtol(s.c_str()+toSize+1,&end,10);
+              if (end!=s.size()+s.c_str())
+                valid=false;
+            }
+          if (from<0)
+            valid=false;
+          if (valid && to<from){
+            //int id=Diags.getDiagnosticIDs()->getCustomDiagID(DiagnosticIDs::Error,"The start of the interval must be not larger than it's end");
+            //Diags.Report(id);
+            llvm::errs()<<"The start of the interval must be not larger than it's end\n";
+            valid=false;
+          }
+          if (!valid)
+            Diags.Report(diag::err_drv_invalid_value)<<A->getAsString(Args)<<s;
+          Opts.OvInsSettings.Intervals.emplace_back(from,to);
+        }
+      }
+    }
+  }
   if (const Arg *A = Args.getLastArg(OPT_Action_Group)) {
     OptSpecifier Opt = OptSpecifier(A->getOption().getID());
     std::optional<frontend::ActionKind> ProgramAction = getFrontendAction(Opt);
@@ -3051,7 +3188,7 @@ static bool ParseFrontendArgs(FrontendOptions &Opts, ArgList &Args,
 
     if (ProgramAction == frontend::FixIt && Opt == OPT_fixit_EQ)
       Opts.FixItSuffix = A->getValue();
-
+    
     if (ProgramAction == frontend::GenerateInterfaceStubs) {
       StringRef ArgStr =
           Args.hasArg(OPT_interface_stub_version_EQ)

@@ -14,6 +14,19 @@
 #ifndef LLVM_CLANG_SEMA_SEMA_H
 #define LLVM_CLANG_SEMA_SEMA_H
 
+#if CACHE_BIN_OP>0
+#define IFCACHE(a) a
+#define IFCACHEC(a) a,
+#define IFCACHEC2(a) ,a
+#define IFNCACHE(a)
+#define IFNCACHEC(a)
+#else
+#define IFCACHE(a)
+#define IFCACHEC(a)
+#define IFCACHEC2(a)
+#define IFNCACHE(a) a
+#define IFNCACHEC(a) a,
+#endif
 #include "clang/APINotes/APINotesManager.h"
 #include "clang/AST/ASTFwd.h"
 #include "clang/AST/ASTLambda.h"
@@ -61,6 +74,7 @@
 #include "clang/Sema/DeclSpec.h"
 #include "clang/Sema/ExternalSemaSource.h"
 #include "clang/Sema/IdentifierResolver.h"
+#include "clang/Sema/OverloadCallback.h"
 #include "clang/Sema/Ownership.h"
 #include "clang/Sema/ParsedAttr.h"
 #include "clang/Sema/Redeclaration.h"
@@ -3626,7 +3640,7 @@ public:
   }
 
   /// Get the module owning an entity.
-  Module *getOwningModule(const Decl *Entity) {
+  Module *getOwningModule(const Decl *Entity) const {
     return Entity->getOwningModule();
   }
 
@@ -10690,7 +10704,7 @@ public:
   void AddArgumentDependentLookupCandidates(
       DeclarationName Name, SourceLocation Loc, ArrayRef<Expr *> Args,
       TemplateArgumentListInfo *ExplicitTemplateArgs,
-      OverloadCandidateSet &CandidateSet, bool PartialOverloading = false);
+      OverloadCandidateSet &CandidateSet, IFCACHEC(ADLResult& Fns) bool PartialOverloading = false);
 
   /// Check the enable_if expressions on the given function. Returns the first
   /// failing attribute, or NULL if they were all successful.
@@ -10724,7 +10738,7 @@ public:
   /// from different modules, and thus an ambiguity error can be downgraded to
   /// an extension warning.
   bool isEquivalentInternalLinkageDeclaration(const NamedDecl *A,
-                                              const NamedDecl *B);
+                                              const NamedDecl *B) const;
   void diagnoseEquivalentInternalLinkageDeclarations(
       SourceLocation Loc, const NamedDecl *D,
       ArrayRef<const NamedDecl *> Equiv);
@@ -10909,7 +10923,8 @@ public:
   void LookupOverloadedBinOp(OverloadCandidateSet &CandidateSet,
                              OverloadedOperatorKind Op,
                              const UnresolvedSetImpl &Fns,
-                             ArrayRef<Expr *> Args, bool RequiresADL = true);
+                             ArrayRef<Expr *> Args,
+                             IFCACHEC(ADLResult* Fns1) IFCACHEC(ADLResult* Fns2) bool PerformADL=true);
 
   /// Create a binary operation that may resolve to an overloaded
   /// operator.
@@ -13347,6 +13362,11 @@ public:
     /// that should be counted toward the maximum instantiation depth.
     bool isInstantiationRecord() const;
   };
+
+  llvm::SmallVector<std::unique_ptr<OverloadCallback>,1>
+      OverloadInspectionCallbacks;
+
+  bool OverloadCaching;
 
   /// A stack object to be created when performing template
   /// instantiation.

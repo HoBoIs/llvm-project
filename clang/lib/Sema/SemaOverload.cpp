@@ -25,6 +25,7 @@
 #include "clang/Basic/OperatorKinds.h"
 #include "clang/Basic/PartialDiagnostic.h"
 #include "clang/Basic/SourceManager.h"
+#include "clang/Basic/Specifiers.h"
 #include "clang/Basic/TargetInfo.h"
 #include "clang/Sema/EnterExpressionEvaluationContext.h"
 #include "clang/Sema/Initialization.h"
@@ -33,8 +34,12 @@
 #include "clang/Sema/SemaARM.h"
 #include "clang/Sema/SemaCUDA.h"
 #include "clang/Sema/SemaObjC.h"
+#include "clang/Sema/OverloadCallback.h"
+#include "clang/Sema/Sema.h"
+#include "clang/Sema/SemaInternal.h"
 #include "clang/Sema/Template.h"
 #include "clang/Sema/TemplateDeduction.h"
+#include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/STLForwardCompat.h"
@@ -46,6 +51,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <optional>
+#include <unordered_map>
 
 using namespace clang;
 using namespace sema;
@@ -619,7 +625,10 @@ NarrowingKind StandardConversionSequence::getNarrowingKind(
 /// dump - Print this standard conversion sequence to standard
 /// error. Useful for debugging overloading issues.
 LLVM_DUMP_METHOD void StandardConversionSequence::dump() const {
-  raw_ostream &OS = llvm::errs();
+  writeToStream(llvm::errs());
+}
+
+void StandardConversionSequence::writeToStream(raw_ostream &OS) const {
   bool PrintedSomething = false;
   if (First != ICK_Identity) {
     OS << GetImplicitConversionName(First);
@@ -657,10 +666,13 @@ LLVM_DUMP_METHOD void StandardConversionSequence::dump() const {
 
 /// dump - Print this user-defined conversion sequence to standard
 /// error. Useful for debugging overloading issues.
-void UserDefinedConversionSequence::dump() const {
-  raw_ostream &OS = llvm::errs();
+LLVM_DUMP_METHOD void UserDefinedConversionSequence::dump() const {
+  writeToStream(llvm::errs());
+}
+
+void UserDefinedConversionSequence::writeToStream(raw_ostream &OS) const {
   if (Before.First || Before.Second || Before.Third) {
-    Before.dump();
+    Before.writeToStream(OS);
     OS << " -> ";
   }
   if (ConversionFunction)
@@ -669,7 +681,7 @@ void UserDefinedConversionSequence::dump() const {
     OS << "aggregate initialization";
   if (After.First || After.Second || After.Third) {
     OS << " -> ";
-    After.dump();
+    After.writeToStream(OS);
   }
 }
 
@@ -1681,8 +1693,13 @@ TryUserDefinedConversion(Sema &S, Expr *From, QualType ToType,
   }
 
   // Attempt user-defined conversion.
-  OverloadCandidateSet Conversions(From->getExprLoc(),
+  OverloadCandidateSet Conversions(S, From->getExprLoc(),
                                    OverloadCandidateSet::CSK_Normal);
+  if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty() )){
+      addSetInfo(S.OverloadInspectionCallbacks, Conversions,
+                 {ToType.getAsString()+" Y",From,{},{},AllowExplicit==AllowedExplicit::None});
+      //toType.toString();
+  }
   switch (IsUserDefinedConversion(S, From, ToType, ICS.UserDefined,
                                   Conversions, AllowExplicit,
                                   AllowObjCConversionOnExplicit)) {
@@ -4326,8 +4343,10 @@ IsUserDefinedConversion(Sema &S, Expr *From, QualType ToType,
 bool
 Sema::DiagnoseMultipleUserDefinedConversion(Expr *From, QualType ToType) {
   ImplicitConversionSequence ICS;
-  OverloadCandidateSet CandidateSet(From->getExprLoc(),
+  OverloadCandidateSet CandidateSet(*this, From->getExprLoc(),
                                     OverloadCandidateSet::CSK_Normal);
+  //if (LLVM_UNLIKELY(!OverloadInspectionCallbacks.empty()))//TODO:MaybeRemove
+  //  addSetInfo(OverloadInspectionCallbacks, CandidateSet, {From,From->getEndLoc()});
   OverloadingResult OvResult =
     IsUserDefinedConversion(*this, From, ToType, ICS.UserDefined,
                             CandidateSet, AllowedExplicit::None, false);
@@ -5335,8 +5354,13 @@ FindConversionForRefInit(Sema &S, ImplicitConversionSequence &ICS,
                          bool AllowExplicit) {
   assert(T2->isRecordType() && "Can only find conversions of record types.");
   auto *T2RecordDecl = T2->castAsCXXRecordDecl();
-  OverloadCandidateSet CandidateSet(
+//  auto *T2RecordDecl = cast<CXXRecordDecl>(T2->castAs<RecordType>()->getDecl());
+  OverloadCandidateSet CandidateSet(S,
       DeclLoc, OverloadCandidateSet::CSK_InitByUserDefinedConversion);
+  if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))//TODO:MaybeRemove
+    addSetInfo(S.OverloadInspectionCallbacks, CandidateSet,
+               {T2.getAsString(),Init,{},{},!AllowExplicit});
+  //T2.getAsString();
   const auto &Conversions = T2RecordDecl->getVisibleConversionFunctions();
   for (auto I = Conversions.begin(), E = Conversions.end(); I != E; ++I) {
     NamedDecl *D = *I;
@@ -6038,6 +6062,47 @@ TryListConversion(Sema &S, InitListExpr *From, QualType ToType,
   return Result;
 }
 
+static ImplicitConversionSequence
+TryCopyInitializationCached(Sema &S, Expr *From, QualType ToType,
+                      bool SuppressUserConversions,
+                      bool InOverloadResolution,
+                      bool AllowObjCWritebackConversion,
+                      bool AllowExplicit) {
+
+  struct Params{
+    QualType from,to;
+    bool pmrs[4];
+    ExprValueKind vk;
+    bool operator==(const Params& o)const{
+      return from==o.from && to==o.to&& vk==o.vk && pmrs[0]==o.pmrs[0]
+        && pmrs[1]==o.pmrs[1]&& pmrs[2]==o.pmrs[2]&& pmrs[3]==o.pmrs[3];
+    }
+  };
+  Params p;
+  p.from=From->getType();
+  p.to=ToType;
+  p.vk=From->getValueKind();
+  p.pmrs[0] = SuppressUserConversions;
+  p.pmrs[1] = InOverloadResolution;
+  p.pmrs[2] = AllowObjCWritebackConversion;
+  p.pmrs[3] = AllowExplicit;
+  auto hashFn=[](const Params& p){
+    return size_t(p.from.getAsOpaquePtr())^(p.vk<<3)^
+        (((size_t)p.to.getAsOpaquePtr())<<1)^(p.pmrs[0]<<2);};
+  static std::unordered_map<Params, ImplicitConversionSequence, decltype(hashFn)> cache(0,hashFn);
+  auto f=cache.find(p);
+  ImplicitConversionSequence res;
+  if (f!=cache.end() ){
+    res = f->second;
+    return res;
+  }else{
+    res=TryCopyInitialization(S, From, ToType, SuppressUserConversions, InOverloadResolution, AllowObjCWritebackConversion);
+    if (!res.isBad()&&!res.isAmbiguous()){
+      cache.insert(f, {p,res});
+    }
+    return res;
+  }
+}
 /// TryCopyInitialization - Try to copy-initialize a value of type
 /// ToType from the expression From. Return the implicit conversion
 /// sequence required to pass this argument, which may be a bad
@@ -6050,6 +6115,7 @@ TryCopyInitialization(Sema &S, Expr *From, QualType ToType,
                       bool InOverloadResolution,
                       bool AllowObjCWritebackConversion,
                       bool AllowExplicit) {
+
   if (InitListExpr *FromInitList = dyn_cast<InitListExpr>(From))
     return TryListConversion(S, FromInitList, ToType, SuppressUserConversions,
                              InOverloadResolution,AllowObjCWritebackConversion);
@@ -7124,7 +7190,11 @@ ExprResult Sema::PerformContextualImplicitConversion(
     // If one unique T is found:
     // First, build a candidate set from the previously recorded
     // potentially viable conversions.
-    OverloadCandidateSet CandidateSet(Loc, OverloadCandidateSet::CSK_Normal);
+    OverloadCandidateSet CandidateSet(*this, Loc, OverloadCandidateSet::CSK_Normal);
+    if (LLVM_UNLIKELY(!OverloadInspectionCallbacks.empty()))
+      addSetInfo(OverloadInspectionCallbacks, CandidateSet, 
+                 {ToType.getAsString()+" X",From,From->getEndLoc(),{},true});
+    //ToType->getNameAsString
     collectViableConversionCandidates(*this, From, ToType, ViableConversions,
                                       CandidateSet);
 
@@ -10625,16 +10695,13 @@ void Sema::AddBuiltinOperatorCandidates(OverloadedOperatorKind Op,
     break;
   }
 }
-
-void
-Sema::AddArgumentDependentLookupCandidates(DeclarationName Name,
-                                           SourceLocation Loc,
-                                           ArrayRef<Expr *> Args,
-                                 TemplateArgumentListInfo *ExplicitTemplateArgs,
-                                           OverloadCandidateSet& CandidateSet,
-                                           bool PartialOverloading) {
+/*
+static ADLResult getADLLookupRaw(const DeclarationName& Name,
+                                 const SourceLocation& Loc,
+                                 ArrayRef<Expr *> Args,
+                                 Sema& S){
   ADLResult Fns;
-
+//ADL here!!!
   // FIXME: This approach for uniquing ADL results (and removing
   // redundant candidates from the set) relies on pointer-equality,
   // which means we need to key off the canonical decl.  However,
@@ -10643,10 +10710,34 @@ Sema::AddArgumentDependentLookupCandidates(DeclarationName Name,
   // we supposed to consider on ADL candidates, anyway?
 
   // FIXME: Pass in the explicit template arguments?
-  ArgumentDependentLookup(Name, Loc, Args, Fns);
+  S.ArgumentDependentLookup(Name, Loc, Args, Fns);
+  return Fns;
+}*/
 
+void
+Sema::AddArgumentDependentLookupCandidates(DeclarationName Name,
+                                           SourceLocation Loc,
+                                           ArrayRef<Expr *> Args,
+                                 TemplateArgumentListInfo *ExplicitTemplateArgs,
+                                           OverloadCandidateSet& CandidateSet,
+                                           IFCACHEC(ADLResult& Fns)
+                                           bool PartialOverloading) {
+  //ADLResult Fns(getADLLookupRaw(Name, Loc, Args, *this));
+#if CACHE_BIN_OP>0
+#else
+  IFNCACHE(ADLResult Fns);
+//ADL here!!!
+  // FIXME: This approach for uniquing ADL results (and removing
+  // redundant candidates from the set) relies on pointer-equality,
+  // which means we need to key off the canonical decl.  However,
+  // always going back to the canonical decl might not get us the
+  // right set of default arguments.  What default arguments are
+  // we supposed to consider on ADL candidates, anyway?
+
+  // FIXME: Pass in the explicit template arguments?
+  IFNCACHE(ArgumentDependentLookup(Name, Loc, Args, Fns));
+#endif
   ArrayRef<Expr *> ReversedArgs;
-
   // Erase all of the candidates we already knew about.
   for (OverloadCandidateSet::iterator Cand = CandidateSet.begin(),
                                    CandEnd = CandidateSet.end();
@@ -10815,7 +10906,7 @@ isBetterMultiversionCandidate(const OverloadCandidate &Cand1,
 /// if any. Returns std::nullopt if there is no implicit object parameter, and a
 /// null QualType if there is a 'matches anything' implicit object parameter.
 static std::optional<QualType>
-getImplicitObjectParamType(ASTContext &Context, const FunctionDecl *F) {
+getImplicitObjectParamType(const ASTContext &Context, const FunctionDecl *F) {
   if (!isa<CXXMethodDecl>(F) || isa<CXXConstructorDecl>(F))
     return std::nullopt;
 
@@ -10828,7 +10919,7 @@ getImplicitObjectParamType(ASTContext &Context, const FunctionDecl *F) {
 
 // As a Clang extension, allow ambiguity among F1 and F2 if they represent
 // represent the same entity.
-static bool allowAmbiguity(ASTContext &Context, const FunctionDecl *F1,
+static bool allowAmbiguity(const ASTContext &Context, const FunctionDecl *F1,
                            const FunctionDecl *F2) {
   if (declaresSameEntity(F1, F2))
     return true;
@@ -10936,10 +11027,20 @@ bool clang::isBetterOverloadCandidate(
     bool PartialOverloading) {
   // Define viable functions to be better candidates than non-viable
   // functions.
-  if (!Cand2.Viable)
-    return Cand1.Viable;
-  else if (!Cand1.Viable)
+  if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+    atCompareOverloadBegin(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2);
+  if (!Cand1.Viable){
+    if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+  	  atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,
+                        Cand1,Cand2,false,viability);
     return false;
+  }
+  if (!Cand2.Viable){
+    if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+  	  atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,
+                        Cand1,Cand2,true,viability);
+    return true;
+  }
 
   // [CUDA] A function with 'never' preference is marked not viable, therefore
   // is never shown up here. The worst preference shown up here is 'wrong side',
@@ -11003,10 +11104,16 @@ bool clang::isBetterOverloadCandidate(
               : SemaCUDA::CFP_WrongSide;
       auto Cand1Emittable = P1 > EmitThreshold;
       auto Cand2Emittable = P2 > EmitThreshold;
-      if (Cand1Emittable && !Cand2Emittable)
+      if (Cand1Emittable && !Cand2Emittable){
+        if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+          atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,true,CUDAEmit);
         return true;
-      if (!Cand1Emittable && Cand2Emittable)
+      }
+      if (!Cand1Emittable && Cand2Emittable){
+        if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+          atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,false,CUDAEmit);
         return false;
+      }
     }
   }
 
@@ -11035,26 +11142,51 @@ bool clang::isBetterOverloadCandidate(
 
   // Define functions that don't require ill-formed conversions for a given
   // argument to be better candidates than functions that do.
+
   unsigned NumArgs = Cand1.Conversions.size();
   assert(Cand2.Conversions.size() == NumArgs && "Overload candidate mismatch");
-  bool HasBetterConversion = false;
+  //bool HasBetterConversion = false;
+  int BetterConversionIndex = -1;
   for (unsigned ArgIdx = StartArg; ArgIdx < NumArgs; ++ArgIdx) {
     bool Cand1Bad = IsIllFormedConversion(Cand1.Conversions[ArgIdx]);
     bool Cand2Bad = IsIllFormedConversion(Cand2.Conversions[ArgIdx]);
     if (Cand1Bad != Cand2Bad) {
-      if (Cand1Bad)
+      if (Cand1Bad){
+    	  if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+      	  atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,
+            Cand1,Cand2,false,badConversion,ArgIdx);
         return false;
-      HasBetterConversion = true;
+      }
+      BetterConversionIndex=ArgIdx;
+      //HasBetterConversion = true;
     }
   }
 
-  if (HasBetterConversion)
+  if (-1!=BetterConversionIndex){
+    if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+      atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,
+        Cand1,Cand2,true,badConversion,BetterConversionIndex);
     return true;
+  }
 
   // C++ [over.match.best]p1:
   //   A viable function F1 is defined to be a better function than another
   //   viable function F2 if for all arguments i, ICSi(F1) is not a worse
   //   conversion sequence than ICSi(F2), and then...
+  if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty())){
+    bool isAny=false;
+    for (const auto& c:S.OverloadInspectionCallbacks)
+      isAny=isAny||c->needAllCompareInfo();
+    if (isAny){
+      std::vector<ImplicitConversionSequence::CompareKind> compares;
+      for (unsigned ArgIdx = StartArg; ArgIdx < NumArgs; ++ArgIdx)
+        compares.push_back(CompareImplicitConversionSequences(S, Loc,
+                                          Cand1.Conversions[ArgIdx],
+                                          Cand2.Conversions[ArgIdx]));
+      for (const auto& c:S.OverloadInspectionCallbacks)
+        c->setCompareInfo(compares);
+    }
+  }
   bool HasWorseConversion = false;
   for (unsigned ArgIdx = StartArg; ArgIdx < NumArgs; ++ArgIdx) {
     switch (CompareImplicitConversionSequences(S, Loc,
@@ -11062,7 +11194,8 @@ bool clang::isBetterOverloadCandidate(
                                                Cand2.Conversions[ArgIdx])) {
     case ImplicitConversionSequence::Better:
       // Cand1 has a better conversion sequence.
-      HasBetterConversion = true;
+      //HasBetterConversion = true;
+      BetterConversionIndex=ArgIdx;
       break;
 
     case ImplicitConversionSequence::Worse:
@@ -11086,6 +11219,8 @@ bool clang::isBetterOverloadCandidate(
       }
 
       // Cand1 can't be better than Cand2.
+      if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+        atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,false,betterConversion,ArgIdx);
       return false;
 
     case ImplicitConversionSequence::Indistinguishable:
@@ -11096,8 +11231,11 @@ bool clang::isBetterOverloadCandidate(
 
   //    -- for some argument j, ICSj(F1) is a better conversion sequence than
   //       ICSj(F2), or, if not that,
-  if (HasBetterConversion && !HasWorseConversion)
+  if (-1!=BetterConversionIndex && !HasWorseConversion){
+    if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+      atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,true,betterConversion,BetterConversionIndex);
     return true;
+  }
 
   //   -- the context is an initialization by user-defined conversion
   //      (see 8.5, 13.3.1.5) and the standard conversion sequence
@@ -11121,9 +11259,13 @@ bool clang::isBetterOverloadCandidate(
       Result = CompareStandardConversionSequences(S, Loc,
                                                   Cand1.FinalConversion,
                                                   Cand2.FinalConversion);
-
-    if (Result != ImplicitConversionSequence::Indistinguishable)
+    if (Result != ImplicitConversionSequence::Indistinguishable){
+      if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+        atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,
+          Cand1,Cand2,Result == ImplicitConversionSequence::Better,
+          betterImplicitConversion);
       return Result == ImplicitConversionSequence::Better;
+    }
 
     // FIXME: Compare kind of reference binding if conversion functions
     // convert to a reference type used in direct reference binding, per
@@ -11135,12 +11277,17 @@ bool clang::isBetterOverloadCandidate(
   //
   // When the context is initialization by constructor ([over.match.ctor] or
   // either phase of [over.match.list]), a constructor is preferred over
-  // a conversion function.
+  // a conversion function.  
   if (Kind == OverloadCandidateSet::CSK_InitByConstructor && NumArgs == 1 &&
-      Cand1.Function && Cand2.Function &&
-      isa<CXXConstructorDecl>(Cand1.Function) !=
-          isa<CXXConstructorDecl>(Cand2.Function))
-    return isa<CXXConstructorDecl>(Cand1.Function);
+      Cand1.Function && Cand2.Function){
+      if (isa<CXXConstructorDecl>(Cand1.Function) !=
+          isa<CXXConstructorDecl>(Cand2.Function)){
+      	if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+        	atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,
+            isa<CXXConstructorDecl>(Cand1.Function),constructor);
+        return isa<CXXConstructorDecl>(Cand1.Function);
+      }
+  }
 
   if (Cand1.StrictPackMatch != Cand2.StrictPackMatch)
     return Cand2.StrictPackMatch;
@@ -11151,8 +11298,11 @@ bool clang::isBetterOverloadCandidate(
                                Cand1.Function->getPrimaryTemplate();
   bool Cand2IsSpecialization = Cand2.Function &&
                                Cand2.Function->getPrimaryTemplate();
-  if (Cand1IsSpecialization != Cand2IsSpecialization)
-    return Cand2IsSpecialization;
+  if (Cand1IsSpecialization != Cand2IsSpecialization){
+      if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+        atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,Cand2IsSpecialization,isSpecialization);
+      return Cand2IsSpecialization;
+  }
 
   //   -- F1 and F2 are function template specializations, and the function
   //      template for F1 is more specialized than the template for F2
@@ -11174,6 +11324,9 @@ bool clang::isBetterOverloadCandidate(
             Obj2Context ? S.Context.getCanonicalTagType(Obj2Context)
                         : QualType{},
             Cand1.isReversed() ^ Cand2.isReversed(), PartialOverloading)) {
+     	if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+       	atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,
+          BetterTemplate==Cand1.Function->getPrimaryTemplate(),moreSpecialized);
       return BetterTemplate == Cand1.Function->getPrimaryTemplate();
     }
   }
@@ -11183,8 +11336,12 @@ bool clang::isBetterOverloadCandidate(
   if (FunctionDecl *F = getMorePartialOrderingConstrained(
           S, Cand1.Function, Cand2.Function, Cand1.isReversed(),
           Cand2.isReversed());
-      F && F == Cand1.Function)
+      F && F == Cand1.Function){
+      	if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+        	atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,
+            Cand1,Cand2,true,moreSpecialized);//NOTE: More consstrained
     return true;
+  }
 
   //   -- F1 is a constructor for a class D, F2 is a constructor for a base
   //      class B of D, and for all arguments the corresponding parameters of
@@ -11194,16 +11351,25 @@ bool clang::isBetterOverloadCandidate(
       isa_and_nonnull<ConstructorUsingShadowDecl>(Cand1.FoundDecl.getDecl());
   bool Cand2IsInherited =
       isa_and_nonnull<ConstructorUsingShadowDecl>(Cand2.FoundDecl.getDecl());
-  if (Cand1IsInherited != Cand2IsInherited)
+  if (Cand1IsInherited != Cand2IsInherited){
+    if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+      atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,Cand2IsInherited,isInherited);
     return Cand2IsInherited;
+  }
   else if (Cand1IsInherited) {
     assert(Cand2IsInherited);
     auto *Cand1Class = cast<CXXRecordDecl>(Cand1.Function->getDeclContext());
     auto *Cand2Class = cast<CXXRecordDecl>(Cand2.Function->getDeclContext());
-    if (Cand1Class->isDerivedFrom(Cand2Class))
+    if (Cand1Class->isDerivedFrom(Cand2Class)){
+      if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+        atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,true,derivedFromOther);
       return true;
-    if (Cand2Class->isDerivedFrom(Cand1Class))
+    }
+    if (Cand2Class->isDerivedFrom(Cand1Class)){
+      if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+        atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,false,derivedFromOther);
       return false;
+    }
     // Inherited from sibling base classes: still ambiguous.
   }
 
@@ -11214,8 +11380,11 @@ bool clang::isBetterOverloadCandidate(
   // We rank reversed + different operator as worse than just reversed, but
   // that comparison can never happen, because we only consider reversing for
   // the maximally-rewritten operator (== or <=>).
-  if (Cand1.RewriteKind != Cand2.RewriteKind)
+  if (Cand1.RewriteKind != Cand2.RewriteKind){
+    if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+      atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,Cand1.RewriteKind < Cand2.RewriteKind,RewriteKind);
     return Cand1.RewriteKind < Cand2.RewriteKind;
+  }
 
   // Check C++17 tie-breakers for deduction guides.
   {
@@ -11223,14 +11392,22 @@ bool clang::isBetterOverloadCandidate(
     auto *Guide2 = dyn_cast_or_null<CXXDeductionGuideDecl>(Cand2.Function);
     if (Guide1 && Guide2) {
       //  -- F1 is generated from a deduction-guide and F2 is not
-      if (Guide1->isImplicit() != Guide2->isImplicit())
+      if (Guide1->isImplicit() != Guide2->isImplicit()){
+        if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+          atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,Guide2->isImplicit(),guideImplicit);
         return Guide2->isImplicit();
-
+      }
       //  -- F1 is the copy deduction candidate(16.3.1.8) and F2 is not
-      if (Guide1->getDeductionCandidateKind() == DeductionCandidate::Copy)
+      if (Guide1->getDeductionCandidateKind() == DeductionCandidate::Copy){
+        if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+          atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,true,guideCopy);
         return true;
-      if (Guide2->getDeductionCandidateKind() == DeductionCandidate::Copy)
+      }
+      if (Guide2->getDeductionCandidateKind() == DeductionCandidate::Copy){
+        if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+          atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,false,guideCopy);
         return false;
+      }
 
       //  --F1 is generated from a non-template constructor and F2 is generated
       //  from a constructor template
@@ -11241,38 +11418,57 @@ bool clang::isBetterOverloadCandidate(
                              FunctionDecl::TemplatedKind::TK_NonTemplate;
         bool isC2Templated = Constructor2->getTemplatedKind() !=
                              FunctionDecl::TemplatedKind::TK_NonTemplate;
-        if (isC1Templated != isC2Templated)
+        if (isC1Templated != isC2Templated){
+          if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+            atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,isC2Templated,guideTemplated);
           return isC2Templated;
-      }
+        }
+      }    
     }
   }
 
   // Check for enable_if value-based overload resolution.
   if (Cand1.Function && Cand2.Function) {
     Comparison Cmp = compareEnableIfAttrs(S, Cand1.Function, Cand2.Function);
-    if (Cmp != Comparison::Equal)
+    if (Cmp != Comparison::Equal){
+      if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+        atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,Cmp==Comparison::Better,enableIf);
       return Cmp == Comparison::Better;
+    }
   }
 
   bool HasPS1 = Cand1.Function != nullptr &&
                 functionHasPassObjectSizeParams(Cand1.Function);
   bool HasPS2 = Cand2.Function != nullptr &&
                 functionHasPassObjectSizeParams(Cand2.Function);
-  if (HasPS1 != HasPS2 && HasPS1)
-    return true;
+  if (HasPS1 != HasPS2){
+     if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+       atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,HasPS1,parameterObjectSize);
+     return HasPS1;
+  }
+
 
   auto MV = isBetterMultiversionCandidate(Cand1, Cand2);
-  if (MV == Comparison::Better)
+  if (MV == Comparison::Better){
+    if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+      atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,true,multiversion);
     return true;
-  if (MV == Comparison::Worse)
+  }
+  if (MV == Comparison::Worse){
+    if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+      atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,false,multiversion);
     return false;
+  }
 
   // If other rules cannot determine which is better, CUDA preference is used
   // to determine which is better.
   if (S.getLangOpts().CUDA && Cand1.Function && Cand2.Function) {
     FunctionDecl *Caller = S.getCurFunctionDecl(/*AllowLambda=*/true);
-    return S.CUDA().IdentifyPreference(Caller, Cand1.Function) >
+    bool res=S.CUDA().IdentifyPreference(Caller, Cand1.Function) >
            S.CUDA().IdentifyPreference(Caller, Cand2.Function);
+    if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+      atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,res,CUDApreference);
+    return res;
   }
 
   // General member function overloading is handled above, so this only handles
@@ -11285,13 +11481,20 @@ bool clang::isBetterOverloadCandidate(
     LangAS AS1 = CD1->getMethodQualifiers().getAddressSpace();
     LangAS AS2 = CD2->getMethodQualifiers().getAddressSpace();
     if (AS1 != AS2) {
-      if (Qualifiers::isAddressSpaceSupersetOf(AS2, AS1, S.getASTContext()))
+      if (Qualifiers::isAddressSpaceSupersetOf(AS2, AS1, S.getASTContext())){
+  	    if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+    	    atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,true,addressSpace);
         return true;
-      if (Qualifiers::isAddressSpaceSupersetOf(AS1, AS2, S.getASTContext()))
+      }
+      if (Qualifiers::isAddressSpaceSupersetOf(AS1, AS2, S.getASTContext())){
+      	if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+        	atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,false,addressSpace);
         return false;
+      }
     }
   }
-
+  if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+    atCompareOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,Cand1,Cand2,false,inconclusive);
   return false;
 }
 
@@ -11303,7 +11506,7 @@ bool clang::isBetterOverloadCandidate(
 /// declarations visible to be ambiguous in some cases (this happens when using
 /// a modularized libstdc++).
 bool Sema::isEquivalentInternalLinkageDeclaration(const NamedDecl *A,
-                                                  const NamedDecl *B) {
+                                                  const NamedDecl *B) const {
   auto *VA = dyn_cast_or_null<ValueDecl>(A);
   auto *VB = dyn_cast_or_null<ValueDecl>(B);
   if (!VA || !VB)
@@ -11317,6 +11520,8 @@ bool Sema::isEquivalentInternalLinkageDeclaration(const NamedDecl *A,
       VA->isExternallyVisible() || VB->isExternallyVisible())
     return false;
 
+  VA->dump();
+  VB->dump();
   // Check that the declarations appear to be equivalent.
   //
   // FIXME: Checking the type isn't really enough to resolve the ambiguity.
@@ -11560,6 +11765,9 @@ OverloadingResult OverloadCandidateSet::BestViableFunction(Sema &S,
                                                            SourceLocation Loc,
                                                            iterator &Best) {
 
+  if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+    atOverloadBegin(S.OverloadInspectionCallbacks,S,Loc,*this);
+
   assert((shouldDeferTemplateArgumentDeduction(S.getLangOpts()) ||
           DeferredCandidatesCount == 0) &&
          "Unexpected deferred template candidates");
@@ -11571,13 +11779,20 @@ OverloadingResult OverloadCandidateSet::BestViableFunction(Sema &S,
     OverloadingResult Res = BestViableFunctionImpl(S, Loc, Best);
     if (Best != end() && Best->isPerfectMatch(S.Context)) {
       if (!(HasDeferredTemplateConstructors &&
-            isa_and_nonnull<CXXConversionDecl>(Best->Function)))
+            isa_and_nonnull<CXXConversionDecl>(Best->Function))){
+        if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+          atOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,*this,Res,&*Best);
         return Res;
+      }
     }
   }
 
   InjectNonDeducedTemplateCandidates(S);
-  return BestViableFunctionImpl(S, Loc, Best);
+
+  OverloadingResult Res = BestViableFunctionImpl(S, Loc, Best);
+  if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+    atOverloadEnd(S.OverloadInspectionCallbacks,S,Loc,*this,Res,&*Best);
+  return Res;
 }
 
 OverloadingResult OverloadCandidateSet::BestViableFunctionImpl(
@@ -11596,9 +11811,9 @@ OverloadingResult OverloadCandidateSet::BestViableFunctionImpl(
   for (auto *Cand : Candidates) {
     Cand->Best = false;
     if (Cand->Viable) {
-      if (Best == end() ||
-          isBetterOverloadCandidate(S, *Cand, *Best, Loc, Kind))
+      if (Best == end() || isBetterOverloadCandidate(S, *Cand, *Best, Loc, Kind)){
         Best = Cand;
+      }
     } else if (Cand->NotValidBecauseConstraintExprHasError()) {
       // This candidate has constraint that we were unable to evaluate because
       // it referenced an expression that contained an error. Rather than fall
@@ -11610,8 +11825,9 @@ OverloadingResult OverloadCandidateSet::BestViableFunctionImpl(
   }
 
   // If we didn't find any viable functions, abort.
-  if (Best == end())
+  if (Best == end()){
     return OR_No_Viable_Function;
+  }
 
   llvm::SmallVector<OverloadCandidate *, 4> PendingBest;
   llvm::SmallVector<const NamedDecl *, 4> EquivalentCands;
@@ -11629,10 +11845,11 @@ OverloadingResult OverloadCandidateSet::BestViableFunctionImpl(
         Cand->Best = true;
 
         if (S.isEquivalentInternalLinkageDeclaration(Cand->Function,
-                                                     Curr->Function))
+                                                     Curr->Function)){
           EquivalentCands.push_back(Cand->Function);
-        else
+	      }else{
           Best = end();
+        }
       }
     }
   }
@@ -13402,7 +13619,11 @@ SmallVector<OverloadCandidate *, 32> OverloadCandidateSet::CompleteCandidates(
 
   return Cands;
 }
-
+OverloadCandidateSet::~OverloadCandidateSet(){
+  if (LLVM_UNLIKELY(!S.OverloadInspectionCallbacks.empty()))
+    destructOCS(S.OverloadInspectionCallbacks, this);
+  destroyCandidates();
+}
 bool OverloadCandidateSet::shouldDeferDiags(Sema &S, ArrayRef<Expr *> Args,
                                             SourceLocation OpLoc) {
   bool DeferHint = false;
@@ -14484,10 +14705,16 @@ void Sema::AddOverloadedCallCandidates(UnresolvedLookupExpr *ULE,
                                CandidateSet, PartialOverloading,
                                /*KnownValid*/ true);
 
-  if (ULE->requiresADL())
+  if (ULE->requiresADL()){
+#if CACHE_BIN_OP>0
+    ADLResult Fns;
+    ArgumentDependentLookup(ULE->getName(), ULE->getExprLoc(), Args, Fns);
+#endif
     AddArgumentDependentLookupCandidates(ULE->getName(), ULE->getExprLoc(),
                                          Args, ExplicitTemplateArgs,
-                                         CandidateSet, PartialOverloading);
+                                         CandidateSet,
+                                         IFCACHEC(Fns) PartialOverloading);
+  }
 }
 
 void Sema::AddOverloadedCallCandidates(
@@ -14534,7 +14761,11 @@ static bool DiagnoseTwoPhaseLookup(
     if (!R.empty()) {
       R.suppressDiagnostics();
 
-      OverloadCandidateSet Candidates(FnLoc, CSK);
+      OverloadCandidateSet Candidates(SemaRef, FnLoc, CSK);
+      if (LLVM_UNLIKELY(!SemaRef.OverloadInspectionCallbacks.empty()))//TODO:MaybeRemove
+        addSetInfo(SemaRef.OverloadInspectionCallbacks, Candidates, 
+                   {R.getLookupName().getAsString(),Args});
+      //R.getLookupNameInfo().getName();
       SemaRef.AddOverloadedCallCandidates(R, ExplicitTemplateArgs, Args,
                                           Candidates);
 
@@ -14995,7 +15226,9 @@ ExprResult Sema::BuildOverloadedCallExpr(Scope *S, Expr *Fn,
       CalleesAddressIsTaken ? OverloadCandidateSet::CSK_AddressOfOverloadSet
                             : OverloadCandidateSet::CSK_Normal;
 
-  OverloadCandidateSet CandidateSet(Fn->getExprLoc(), CSK);
+  OverloadCandidateSet CandidateSet(*this, Fn->getExprLoc(), CSK);
+  if (LLVM_UNLIKELY(!OverloadInspectionCallbacks.empty()))//TODO:MaybeRemove
+    addSetInfo(OverloadInspectionCallbacks, CandidateSet, {ULE->getNameInfo().getName().getAsString(),Args,RParenLoc});
   ExprResult result;
 
   if (buildOverloadedCallSet(S, Fn, ULE, Args, LParenLoc, &CandidateSet,
@@ -15206,7 +15439,11 @@ Sema::CreateOverloadedUnaryOp(SourceLocation OpLoc, UnaryOperatorKind Opc,
   }
 
   // Build an empty overload set.
-  OverloadCandidateSet CandidateSet(OpLoc, OverloadCandidateSet::CSK_Operator);
+  OverloadCandidateSet CandidateSet(*this, OpLoc, OverloadCandidateSet::CSK_Operator);
+  if (LLVM_UNLIKELY(!OverloadInspectionCallbacks.empty()))
+      addSetInfo(OverloadInspectionCallbacks, CandidateSet, {OpName.getAsString(),ArgsArray});
+    //getOperatorSpelling(Set->getRewriteInfo().OriginalOperator);
+  //OpName(Op or Opc)
 
   // Add the candidates from the given function set.
   AddNonMemberOperatorCandidates(Fns, ArgsArray, CandidateSet);
@@ -15216,9 +15453,13 @@ Sema::CreateOverloadedUnaryOp(SourceLocation OpLoc, UnaryOperatorKind Opc,
 
   // Add candidates from ADL.
   if (PerformADL) {
+#if CACHE_BIN_OP>0
+    ADLResult Fns;
+    ArgumentDependentLookup(OpName,OpLoc, ArgsArray, Fns);
+#endif
     AddArgumentDependentLookupCandidates(OpName, OpLoc, ArgsArray,
                                          /*ExplicitTemplateArgs*/nullptr,
-                                         CandidateSet);
+                                         CandidateSet IFCACHEC2(Fns));
   }
 
   // Add builtin operator candidates.
@@ -15354,7 +15595,8 @@ Sema::CreateOverloadedUnaryOp(SourceLocation OpLoc, UnaryOperatorKind Opc,
 void Sema::LookupOverloadedBinOp(OverloadCandidateSet &CandidateSet,
                                  OverloadedOperatorKind Op,
                                  const UnresolvedSetImpl &Fns,
-                                 ArrayRef<Expr *> Args, bool PerformADL) {
+                                 ArrayRef<Expr *> Args,
+                                 IFCACHEC(ADLResult* Fns1) IFCACHEC(ADLResult* Fns2) bool PerformADL) {
   SourceLocation OpLoc = CandidateSet.getLocation();
 
   OverloadedOperatorKind ExtraOp =
@@ -15392,16 +15634,44 @@ void Sema::LookupOverloadedBinOp(OverloadCandidateSet &CandidateSet,
   // which don't get here).
   if (Op != OO_Equal && PerformADL) {
     DeclarationName OpName = Context.DeclarationNames.getCXXOperatorName(Op);
+#if CACHE_BIN_OP>0
+    if (!Fns1) {
+      ADLResult Fnsa;
+      ArgumentDependentLookup(OpName, OpLoc, Args, Fnsa);
+      AddArgumentDependentLookupCandidates(OpName, OpLoc, Args,
+                                         /*ExplicitTemplateArgs*/ nullptr,
+                                         CandidateSet, Fnsa);
+    }else{
+      AddArgumentDependentLookupCandidates(OpName, OpLoc, Args,
+                                         /*ExplicitTemplateArgs*/ nullptr,
+                                         CandidateSet, *Fns1);
+    }
+    if (ExtraOp) {
+      DeclarationName ExtraOpName =
+          Context.DeclarationNames.getCXXOperatorName(ExtraOp);
+      if ( !Fns2) {
+        ADLResult Fnsa;
+        ArgumentDependentLookup(ExtraOpName, OpLoc, Args, Fnsa);
+        AddArgumentDependentLookupCandidates(ExtraOpName, OpLoc, Args,
+                                             /*ExplicitTemplateArgs*/ nullptr,
+                                             CandidateSet, Fnsa);
+      }else
+        AddArgumentDependentLookupCandidates(ExtraOpName, OpLoc, Args,
+                                             /*ExplicitTemplateArgs*/ nullptr,
+                                             CandidateSet, *Fns2);
+    }
+#else
     AddArgumentDependentLookupCandidates(OpName, OpLoc, Args,
                                          /*ExplicitTemplateArgs*/ nullptr,
                                          CandidateSet);
     if (ExtraOp) {
       DeclarationName ExtraOpName =
           Context.DeclarationNames.getCXXOperatorName(ExtraOp);
-      AddArgumentDependentLookupCandidates(ExtraOpName, OpLoc, Args,
+    AddArgumentDependentLookupCandidates(ExtraOpName, OpLoc, Args,
                                            /*ExplicitTemplateArgs*/ nullptr,
                                            CandidateSet);
     }
+#endif
   }
 
   // Add builtin operator candidates.
@@ -15420,6 +15690,77 @@ void Sema::LookupOverloadedBinOp(OverloadCandidateSet &CandidateSet,
   AddBuiltinOperatorCandidates(Op, OpLoc, Args, CandidateSet);
 }
 
+#if CACHE_BIN_OP>0
+static NamedDecl* getFirstRewritten(const UnresolvedSetImpl &Fns,DeclarationName rewritenOp){
+  if (rewritenOp.isEmpty())return nullptr;
+  unsigned fst=0;
+  unsigned lst=Fns.size();
+  if (lst==0) return nullptr;
+  if (Fns[lst-1]->getDeclName()!=rewritenOp) return nullptr;
+  while (fst+1 != lst){
+    unsigned mid=(fst+lst)/2;
+    if (Fns[mid]->getDeclName() == rewritenOp)
+      fst=mid;
+    else
+      lst=mid;
+  }
+  //return Fns[fst]->getAsFunction();
+  return Fns[fst];
+};
+namespace {
+  struct CacheKey{
+    const QualType lhs,rhs;
+    //const ExprValueKind lk,rk;
+    //const OverloadedOperatorKind Kind;
+    //const bool AllowRewritten;
+    const int CombinedData;
+    const unsigned int size,AdlSize;
+    const NamedDecl* fst, *fstRewriten;
+    CacheKey():lhs(),rhs(),CombinedData(),size(),AdlSize(),fst(),fstRewriten(){}
+    CacheKey(const Expr * const Args[2],OverloadedOperatorKind K,bool CanRewrite,size_t s,size_t AdlS,const UnresolvedSetImpl& Fns,DeclarationName rewritenOp):
+                          lhs(Args[0]->getType().getCanonicalType()),
+                          rhs(Args[1]->getType().getCanonicalType()),
+                          CombinedData(CanRewrite |
+                                (Args[0]->getValueKind()<<1) |
+                                (Args[1]->getValueKind()<<3) |
+                                ((lhs->getAsCXXRecordDecl()&&lhs->getAsCXXRecordDecl()->hasDefinition())<<5)|
+                                ((CanRewrite &&
+                                 rhs->getAsCXXRecordDecl()&&rhs->getAsCXXRecordDecl()->hasDefinition())<<6)|
+                                (K<<7)),
+                          size(s),AdlSize(AdlS),
+                          fst(Fns.size()?(NamedDecl*)Fns[0]:nullptr),fstRewriten(getFirstRewritten(Fns, rewritenOp)){
+                            //lhs->getAsCXXRecordDecl()->methods().begin()-lhs->getAsCXXRecordDecl()->methods().begin();
+                            static_assert(OverloadedOperatorKind::NUM_OVERLOADED_OPERATORS < std::numeric_limits<int>::max()/(1<<7),"Why do we have this many operators? This in nonsense!");
+                          };
+                          //lk(Args[0]->getValueKind()),
+                          //rk(Args[1]->getValueKind()),Kind(K),AllowRewritten(CanRewrite){};
+    bool operator==(const CacheKey& o)const{
+      return lhs==o.lhs && rhs==o.rhs && CombinedData==o.CombinedData &&
+             size==o.size && AdlSize==o.AdlSize && fst==o.fst && fstRewriten==o.fstRewriten;
+      // && lk==o.lk && rk ==o.rk && Kind==o.Kind && AllowRewritten==o.AllowRewritten;
+    }
+  };
+  struct CacheHash{
+    size_t operator()(const CacheKey& val)const{
+      return size_t (val.lhs.getAsOpaquePtr()) ^
+        (size_t(val.rhs.getAsOpaquePtr()) << 1) ^
+        (size_t(val.CombinedData+(size_t(val.size)<<32)) <<2);
+    };
+  };
+  struct CacheValue{
+    OverloadCandidate cand;
+    llvm::SmallVector<ImplicitConversionSequence,2> ICS;
+    OverloadingResult res;
+    bool hadMultipleCandidates;
+    CacheValue(const OverloadCandidate& c, OverloadingResult r, bool h):
+        cand(c),
+        ICS(c.Conversions.begin(),c.Conversions.end()),
+        res(r),
+        hadMultipleCandidates(h){
+    }
+  };
+};
+#endif
 ExprResult Sema::CreateOverloadedBinOp(SourceLocation OpLoc,
                                        BinaryOperatorKind Opc,
                                        const UnresolvedSetImpl &Fns, Expr *LHS,
@@ -15501,19 +15842,106 @@ ExprResult Sema::CreateOverloadedBinOp(SourceLocation OpLoc,
     return CreateBuiltinBinOp(OpLoc, Opc, Args[0], Args[1]);
 
   // Build the overload set.
-  OverloadCandidateSet CandidateSet(OpLoc, OverloadCandidateSet::CSK_Operator,
-                                    OverloadCandidateSet::OperatorRewriteInfo(
-                                        Op, OpLoc, AllowRewrittenCandidates));
+  OverloadCandidateSet CandidateSet(*this ,OpLoc, OverloadCandidateSet::CSK_Operator,
+                          OverloadCandidateSet::OperatorRewriteInfo(
+                            Op, OpLoc, AllowRewrittenCandidates));//???
+  if (LLVM_UNLIKELY(!OverloadInspectionCallbacks.empty()))
+      addSetInfo(OverloadInspectionCallbacks, CandidateSet, {
+          getOperatorSpelling(Op),Args});
+    //getOperatorSpelling(Set->getRewriteInfo().OriginalOperator);
+  //spelling of Opc
+  OverloadCandidateSet::iterator Best;
+  OverloadingResult ovRes;
+  bool HadMultipleCandidates;
+//#define CACHE_BIN_OP 1
+#if CACHE_BIN_OP>0
+  bool cacheHit=0;
+  static std::unordered_map<CacheKey, CacheValue,CacheHash> cache;
+  auto it=  cache.end();
+  //if (const auto* T1=Args[0]->getType()->getAs<RecordType>())
+  //  if (!T1->isBeingDefined())
+  DeclarationName ExtraOpName{};
+  ADLResult Fns1,Fns2;
+  if (Op != OO_Equal && PerformADL) {
+    DeclarationName OpName=Context.DeclarationNames.getCXXOperatorName(Op);
+    ArgumentDependentLookup(OpName, OpLoc, Args, Fns1);
+
+    OverloadedOperatorKind ExtraOp =
+      CandidateSet.getRewriteInfo().AllowRewrittenCandidates
+          ? getRewrittenOverloadedOperator(Op)
+          : OO_None;
+    if (ExtraOp) {
+      ExtraOpName =
+          Context.DeclarationNames.getCXXOperatorName(ExtraOp);
+      //DeclarationName ExtraOpName =
+      ArgumentDependentLookup(ExtraOpName, OpLoc, Args, Fns2);
+    }
+  }
+#define isTest 0
+  bool hasInitList=isa<InitListExpr> (Args[0]) || isa<InitListExpr>(Args[1]);
+  bool DoCache=OverloadCaching && !hasInitList && !SourceMgr.isInSystemHeader(OpLoc);
+  CacheKey key=DoCache?
+        CacheKey(Args,Op,AllowRewrittenCandidates,Fns.size(),Fns1.size()+Fns2.size(),Fns,ExtraOpName)
+        :CacheKey{};
+  if (DoCache){
+    it=cache.find(key);
+  }
+  if (DoCache && it!=cache.end() && !isTest){
+    ovRes=it->second.res;
+    Best=&it->second.cand;
+    Best->Conversions=it->second.ICS;
+    HadMultipleCandidates=it->second.hadMultipleCandidates;
+    if (LLVM_UNLIKELY(!OverloadInspectionCallbacks.empty()))
+          atOverloadBegin(OverloadInspectionCallbacks,*this,OpLoc,CandidateSet,1);
+    cacheHit=1;
+    if (LLVM_UNLIKELY(!OverloadInspectionCallbacks.empty()))
+          atOverloadEnd(OverloadInspectionCallbacks,*this,OpLoc,CandidateSet,/*OR_Success |*/ovRes,Best);
+#ifdef PRINTSTAT
+    p.cacheHits++;
+#endif
+  }else {
+    if (OverloadCaching && it!=cache.end() && isTest ){
+      cacheHit=1;
+    }
+#endif
   if (DefaultedFn)
     CandidateSet.exclude(DefaultedFn);
-  LookupOverloadedBinOp(CandidateSet, Op, Fns, Args, PerformADL);
+  LookupOverloadedBinOp(CandidateSet, Op, Fns, Args
+#if CACHE_BIN_OP>0
+      ,&Fns1,&Fns2
+#endif
+      , PerformADL
+      );
 
-  bool HadMultipleCandidates = (CandidateSet.size() > 1);
+  HadMultipleCandidates = (CandidateSet.size() > 1);
 
   // Perform overload resolution.
-  OverloadCandidateSet::iterator Best;
-  switch (CandidateSet.BestViableFunction(*this, OpLoc, Best)) {
+  ovRes=CandidateSet.BestViableFunction(*this, OpLoc, Best);
+#if CACHE_BIN_OP>0
+#ifdef PRINTSTAT
+    if (SourceMgr.isInSystemHeader(OpLoc) ){p.stlMiss++;}
+    else p.cacheMiss++;
+#endif
+  }
+#endif
+  switch (ovRes) {
     case OR_Success: {
+#if CACHE_BIN_OP>0
+      bool cachedNow=false;
+      if (DoCache){
+        if (!cacheHit){
+            cache.insert(it,{key,CacheValue(*Best,ovRes,HadMultipleCandidates)});
+#ifdef PRINTSTAT
+            p.cacheSize++;
+#endif
+          cachedNow=true;
+        }else{
+          if (isTest){
+            assert(it->second.cand==*Best);
+          }
+        }
+      }
+#endif
       // We found a built-in operator or an overloaded operator.
       FunctionDecl *FnDecl = Best->Function;
 
@@ -15572,6 +16000,14 @@ ExprResult Sema::CreateOverloadedBinOp(SourceLocation OpLoc,
           }
 
           if (!AmbiguousWith.empty()) {
+#if CACHE_BIN_OP>0
+            if (cachedNow){
+              cache.erase(it);
+#ifdef PRINTSTAT
+              p.cacheSize--;
+#endif
+            }
+#endif
             bool AmbiguousWithSelf =
                 AmbiguousWith.size() == 1 &&
                 declaresSameEntity(AmbiguousWith.front(), FnDecl);
@@ -16049,6 +16485,7 @@ ExprResult Sema::CreateOverloadedArraySubscriptExpr(SourceLocation LLoc,
       return ExprError();
     // Can't add any actual overloads yet
 
+    //ADD LLoc
     return CXXOperatorCallExpr::Create(Context, OO_Subscript, Fn.get(), Args,
                                        Context.DependentTy, VK_PRValue, RLoc,
                                        CurFPFeatureOverrides());
@@ -16060,7 +16497,11 @@ ExprResult Sema::CreateOverloadedArraySubscriptExpr(SourceLocation LLoc,
     return ExprError();
   }
   // Build an empty overload set.
-  OverloadCandidateSet CandidateSet(LLoc, OverloadCandidateSet::CSK_Operator);
+  OverloadCandidateSet CandidateSet(*this,LLoc, OverloadCandidateSet::CSK_Operator);
+  if (LLVM_UNLIKELY(!OverloadInspectionCallbacks.empty()))
+      addSetInfo(OverloadInspectionCallbacks, CandidateSet,
+                {Args[0]->getType().getAsString()+"[]",Args,RLoc});
+  //Args[0]->getType().toString()?+"[]"
 
   // Subscript can only be overloaded as a member function.
 
@@ -16126,6 +16567,7 @@ ExprResult Sema::CreateOverloadedArraySubscriptExpr(SourceLocation LLoc,
         ExprValueKind VK = Expr::getValueKindForType(ResultTy);
         ResultTy = ResultTy.getNonLValueExprType(Context);
 
+        //ADD LLoc
         CallExpr *TheCall = CXXOperatorCallExpr::Create(
             Context, OO_Subscript, FnExpr.get(), MethodArgs, ResultTy, VK, RLoc,
             CurFPFeatureOverrides());
@@ -16313,8 +16755,11 @@ ExprResult Sema::BuildCallToMemberFunction(Scope *S, Expr *MemExprE,
                             : UnresExpr->getBase()->Classify(Context);
 
     // Add overload candidates
-    OverloadCandidateSet CandidateSet(UnresExpr->getMemberLoc(),
-                                      OverloadCandidateSet::CSK_Normal);
+    OverloadCandidateSet CandidateSet(*this,UnresExpr->getMemberLoc(), OverloadCandidateSet::CSK_Normal);
+    if (LLVM_UNLIKELY(!OverloadInspectionCallbacks.empty()))//TODO:MaybeRemove
+      addSetInfo(OverloadInspectionCallbacks, CandidateSet,
+                 {UnresExpr->getMemberNameInfo().getName().getAsString(),Args,RParenLoc,UnresExpr});
+
 
     // FIXME: avoid copy.
     TemplateArgumentListInfo TemplateArgsBuffer, *TemplateArgs = nullptr;
@@ -16558,9 +17003,12 @@ Sema::BuildCallToObjectOfClassType(Scope *S, Expr *Obj,
   //  operators of T. The function call operators of T are obtained by
   //  ordinary lookup of the name operator() in the context of
   //  (E).operator().
-  OverloadCandidateSet CandidateSet(LParenLoc,
+  OverloadCandidateSet CandidateSet(*this,LParenLoc,
                                     OverloadCandidateSet::CSK_Operator);
   DeclarationName OpName = Context.DeclarationNames.getCXXOperatorName(OO_Call);
+  if (LLVM_UNLIKELY(!OverloadInspectionCallbacks.empty()))
+    addSetInfo(OverloadInspectionCallbacks, CandidateSet, {OpName.getAsString(),Args,RParenLoc,Obj});
+  //FIXME :Typename
 
   if (RequireCompleteType(LParenLoc, Object.get()->getType(),
                           diag::err_incomplete_object_call, Object.get()))
@@ -16793,6 +17241,7 @@ Sema::BuildCallToObjectOfClassType(Scope *S, Expr *Obj,
   ExprValueKind VK = Expr::getValueKindForType(ResultTy);
   ResultTy = ResultTy.getNonLValueExprType(Context);
 
+  //ADD LParenLoc
   CallExpr *TheCall = CXXOperatorCallExpr::Create(
       Context, OO_Call, NewFn.get(), MethodArgs, ResultTy, VK, RParenLoc,
       CurFPFeatureOverrides());
@@ -16825,7 +17274,10 @@ ExprResult Sema::BuildOverloadedArrowExpr(Scope *S, Expr *Base,
   //   overload resolution mechanism (13.3).
   DeclarationName OpName =
     Context.DeclarationNames.getCXXOperatorName(OO_Arrow);
-  OverloadCandidateSet CandidateSet(Loc, OverloadCandidateSet::CSK_Operator);
+  OverloadCandidateSet CandidateSet(*this,Loc, OverloadCandidateSet::CSK_Operator);
+  if (LLVM_UNLIKELY(!OverloadInspectionCallbacks.empty()))
+      addSetInfo(OverloadInspectionCallbacks, CandidateSet, {"->",Base,OpLoc});
+  //"->" typename?
 
   if (RequireCompleteType(Loc, Base->getType(),
                           diag::err_typecheck_incomplete_tag, Base))
@@ -16943,8 +17395,11 @@ ExprResult Sema::BuildLiteralOperatorCall(LookupResult &R,
                                        TemplateArgumentListInfo *TemplateArgs) {
   SourceLocation UDSuffixLoc = SuffixInfo.getCXXLiteralOperatorNameLoc();
 
-  OverloadCandidateSet CandidateSet(UDSuffixLoc,
+  OverloadCandidateSet CandidateSet(*this,UDSuffixLoc,
                                     OverloadCandidateSet::CSK_Normal);
+  if (LLVM_UNLIKELY(!OverloadInspectionCallbacks.empty()))
+      addSetInfo(OverloadInspectionCallbacks, CandidateSet, {R.getLookupName().getAsString(),Args,LitEndLoc});
+  //R.getLookupName().getAsString();
   AddNonMemberOperatorCandidates(R.asUnresolvedSet(), Args, CandidateSet,
                                  TemplateArgs);
 

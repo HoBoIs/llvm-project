@@ -469,6 +469,7 @@ class Sema;
                      bool IgnoreFloatToIntegralConversion = false) const;
     bool isPointerConversionToBool() const;
     bool isPointerConversionToVoidPointer(ASTContext& Context) const;
+    void writeToStream(raw_ostream &) const;
     void dump() const;
   };
 
@@ -515,6 +516,7 @@ class Sema;
     /// that refers to \c ConversionFunction.
     DeclAccessPair FoundConversionFunction;
 
+    void writeToStream(raw_ostream &) const;
     void dump() const;
   };
 
@@ -1094,6 +1096,11 @@ class Sema;
           TookAddressOfOverload(false), StrictPackMatch(false),
           IsADLCandidate(llvm::to_underlying(CallExpr::NotADL)),
           HasFinalConversion(false), RewriteKind(CRK_None) {}
+  public:
+    bool operator==(const OverloadCandidate& o)const{
+      //return o.Best==Best && o.IgnoreObjectArgument==IgnoreObjectArgument && o.IsSurrogate==IsSurrogate && o.Viable==Viable && o.IsADLCandidate==IsADLCandidate && IsSurrogate ? o.Surrogate==Surrogate : o.Function==Function;//FIXME: check more arguments
+      return  IsSurrogate ? o.Surrogate==Surrogate :  ((!Function)==(!o.Function)) && (o.Function ? o.Function->getFirstDecl()->getLocation()==Function->getFirstDecl()->getLocation() : true);
+    }
   };
 
   struct DeferredTemplateOverloadCandidate {
@@ -1273,7 +1280,7 @@ class Sema;
     // We store the first few of these
     // inline to avoid allocation for small sets.
     llvm::BumpPtrAllocator SlabAllocator;
-
+    Sema& S;
     SourceLocation Loc;
     CandidateSetKind Kind;
     OperatorRewriteInfo RewriteInfo;
@@ -1335,15 +1342,16 @@ class Sema;
     void destroyCandidates();
 
   public:
-    OverloadCandidateSet(SourceLocation Loc, CandidateSetKind CSK,
+    const Sema& getSema()const {return S;}
+    OverloadCandidateSet(Sema& S, SourceLocation Loc, CandidateSetKind CSK,
                          OperatorRewriteInfo RewriteInfo = {})
-        : FirstDeferredCandidate(nullptr), DeferredCandidatesCount(0),
+        : S(S), FirstDeferredCandidate(nullptr), DeferredCandidatesCount(0),
           HasDeferredTemplateConstructors(false),
           ResolutionByPerfectCandidateIsDisabled(false), Loc(Loc), Kind(CSK),
           RewriteInfo(RewriteInfo) {}
     OverloadCandidateSet(const OverloadCandidateSet &) = delete;
     OverloadCandidateSet &operator=(const OverloadCandidateSet &) = delete;
-    ~OverloadCandidateSet() { destroyCandidates(); }
+    ~OverloadCandidateSet();
 
     SourceLocation getLocation() const { return Loc; }
     CandidateSetKind getKind() const { return Kind; }
@@ -1374,6 +1382,10 @@ class Sema;
     void clear(CandidateSetKind CSK);
 
     using iterator = SmallVectorImpl<OverloadCandidate>::iterator;
+    using const_iterator = SmallVectorImpl<OverloadCandidate>::const_iterator;
+
+    const_iterator begin()const { return Candidates.begin(); }
+    const_iterator end()const { return Candidates.end(); }
 
     iterator begin() { return Candidates.begin(); }
     iterator end() { return Candidates.end(); }

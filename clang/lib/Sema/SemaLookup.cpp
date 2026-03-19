@@ -29,6 +29,7 @@
 #include "clang/Sema/DeclSpec.h"
 #include "clang/Sema/Lookup.h"
 #include "clang/Sema/Overload.h"
+#include "clang/Sema/OverloadCallback.h"
 #include "clang/Sema/RISCVIntrinsicManager.h"
 #include "clang/Sema/Scope.h"
 #include "clang/Sema/ScopeInfo.h"
@@ -2429,7 +2430,7 @@ static bool LookupQualifiedNameInUsingDirectives(Sema &S, LookupResult &R,
 }
 
 bool Sema::LookupQualifiedName(LookupResult &R, DeclContext *LookupCtx,
-                               bool InUnqualifiedLookup) {
+                               bool InUnqualifiedLookup) {//HERE
   assert(LookupCtx && "Sema::LookupQualifiedName requires a lookup context");
 
   if (!R.getLookupName())
@@ -2444,9 +2445,9 @@ bool Sema::LookupQualifiedName(LookupResult &R, DeclContext *LookupCtx,
 
   struct QualifiedLookupInScope {
     bool oldVal;
-    DeclContext *Context;
+    const DeclContext *Context;
     // Set flag in DeclContext informing debugger that we're looking for qualified name
-    QualifiedLookupInScope(DeclContext *ctx)
+    QualifiedLookupInScope(const DeclContext *ctx)
         : oldVal(ctx->shouldUseQualifiedLookup()), Context(ctx) {
       ctx->setUseQualifiedLookup();
     }
@@ -3519,7 +3520,9 @@ Sema::LookupSpecialMember(CXXRecordDecl *RD, CXXSpecialMemberKind SM,
   // Now we perform lookup on the name we computed earlier and do overload
   // resolution. Lookup is only performed directly into the class since there
   // will always be a (possibly implicit) declaration to shadow any others.
-  OverloadCandidateSet OCS(LookupLoc, OverloadCandidateSet::CSK_Normal);
+  OverloadCandidateSet OCS(*this,LookupLoc, OverloadCandidateSet::CSK_Normal);
+  //if (LLVM_UNLIKELY(!OverloadInspectionCallbacks.empty()))//Removed, no actual overload called
+  //  addSetInfo(OverloadInspectionCallbacks, OCS,{Arg});
   DeclContext::lookup_result R = RD->lookup(Name);
 
   if (R.empty()) {

@@ -14,6 +14,8 @@
 #include "clang/Frontend/CommandLineSourceLoc.h"
 #include "clang/Sema/CodeCompleteOptions.h"
 #include "clang/Serialization/ModuleFileExtension.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/MemoryBuffer.h"
@@ -538,6 +540,39 @@ public:
 
   /// Output Path for module output file.
   std::string ModuleOutputPath;
+  enum OvInsLevelEnum{
+    SC_Hide=0,
+    SC_Normal,
+    SC_Verbose
+  };
+  enum OvInsTimeSetting{
+    SC_None=0,
+    SC_Unique=1,
+    SC_Summaize=2,
+    SC_OnlyTime=3
+  };
+
+  struct OvInsSettingsType{
+    llvm::SmallVector<std::pair<unsigned,unsigned>,0> Intervals;
+    std::string CandFunName;
+    unsigned enabled:1;
+    unsigned ShowNonViableCands:1;
+    unsigned ShowIncludes:1;
+    unsigned ShowCompares:2;
+    unsigned ShowEmptyOverloads:1;
+    unsigned ShowImplicitConversions:1;
+    unsigned ShowConversions:2;
+    unsigned ShowBuiltInNonViable:1;
+    unsigned ShowTemplateSpecs:1;
+    unsigned SummarizeBuiltInBinOps:1;
+    unsigned PrintYAML:1;
+    unsigned measureTime:2;
+    unsigned ProfileLevel:4;
+  }OvInsSettings;
+
+  LLVM_PREFERRED_TYPE(bool)
+  unsigned OverloadCaching : 1;
+
 
   /// Output path to dump ranges of deserialized declarations to use as
   /// minimization hints.
@@ -576,6 +611,8 @@ public:
         UseClangIRPipeline(false), ClangIRDisablePasses(false),
         ClangIRDisableCIRVerifier(false), ClangIREnableIdiomRecognizer(false),
         TimeTraceGranularity(500), TimeTraceVerbose(false),
+        OvInsSettings({{},"",false,true,false,SC_Normal,false,false,SC_Normal,false,true,true,false,SC_None,1}),
+        OverloadCaching(false),
         SSAFShowExtractors(false), SSAFShowFormats(false) {}
 
   /// getInputKindForExtension - Return the appropriate input kind for a file
