@@ -1345,9 +1345,9 @@ class Sema;
     const Sema& getSema()const {return S;}
     OverloadCandidateSet(Sema& S, SourceLocation Loc, CandidateSetKind CSK,
                          OperatorRewriteInfo RewriteInfo = {})
-        : S(S), FirstDeferredCandidate(nullptr), DeferredCandidatesCount(0),
-          HasDeferredTemplateConstructors(false),
-          ResolutionByPerfectCandidateIsDisabled(false), Loc(Loc), Kind(CSK),
+        : FirstDeferredCandidate(nullptr), DeferredCandidatesCount(0), HasDeferredTemplateConstructors(false),
+          ResolutionByPerfectCandidateIsDisabled(false),
+          S(S), Loc(Loc), Kind(CSK),
           RewriteInfo(RewriteInfo) {}
     OverloadCandidateSet(const OverloadCandidateSet &) = delete;
     OverloadCandidateSet &operator=(const OverloadCandidateSet &) = delete;

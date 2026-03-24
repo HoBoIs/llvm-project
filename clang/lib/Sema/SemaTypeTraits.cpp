@@ -59,10 +59,11 @@ static CXXMethodDecl *LookupSpecialMemberFromXValue(Sema &SemaRef,
       OpaqueValueExpr(LookupLoc, ThisTy, VK_LValue)
           .Classify(SemaRef.getASTContext());
 
+  // TODO maybe add a call to ovins here
   // Now we perform lookup on the name we computed earlier and do overload
   // resolution. Lookup is only performed directly into the class since there
   // will always be a (possibly implicit) declaration to shadow any others.
-  OverloadCandidateSet OCS(LookupLoc, OverloadCandidateSet::CSK_Normal);
+  OverloadCandidateSet OCS(SemaRef, LookupLoc, OverloadCandidateSet::CSK_Normal);
   DeclContext::lookup_result R = RD->lookup(Name);
 
   if (R.empty())

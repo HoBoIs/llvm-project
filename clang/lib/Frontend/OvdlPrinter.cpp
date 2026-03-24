@@ -1984,7 +1984,7 @@ private:
     return getSrcFromRange(r);
   }
   OvInsSource getTemplateSrc(const FunctionDecl *f) const {
-    llvm::SmallVector<const Expr *> AC;
+    llvm::SmallVector<AssociatedConstraint > AC;
     SourceRange r = f->getDescribedFunctionTemplate()->getSourceRange();
     if (r.getBegin().isInvalid())
       r.setBegin(f->getBeginLoc());
@@ -1994,7 +1994,7 @@ private:
     if (t) {
       t->getAssociatedConstraints(AC);
       if (AC.size())
-        l0 = AC.back()->getEndLoc();
+        l0 = AC.back().ConstraintExpr->getEndLoc(); //FIXME: can be wrong if it has more members
     }
     if (l0 > r.getEnd())
       r.setEnd(l0);
